@@ -1,0 +1,42 @@
+name: Daily Web Crawler
+
+on:
+  schedule:
+    # 排程使用 UTC 時間！台灣時間 (UTC+8) 早上 09:00 = UTC 01:00
+    - cron: '0 1 * * *'
+  workflow_dispatch: # 允許在 GitHub 網頁上手動點擊執行，方便測試
+
+permissions:
+  contents: write # 必須開啟寫入權限，才能把資料 push 回 repo
+
+jobs:
+  run-crawler:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 1. 取得專案程式碼
+        uses: actions/checkout@v4
+
+      - name: 2. 安裝 Python 環境
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 3. 安裝所需套件
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+
+      - name: 4. 執行爬蟲腳本
+        env:
+          # 若有 API Key 或帳號密碼，可存放在 Repo 的 Settings -> Secrets
+          API_KEY: ${{ secrets.API_KEY }}
+        run: python scraper.py
+
+      - name: 5. 將更新的資料存回 GitHub
+        run: |
+          git config --local user.email "github-actions[bot]@://github.com"
+          git config --local user.name "github-actions[bot]"
+          git add data.json
+          # 只有當檔案真的有變動時才執行 commit，避免沒新資料時報錯
+          git diff --quiet && git diff --staged --quiet || (git commit -m "chore: update crawled data" && git push)
