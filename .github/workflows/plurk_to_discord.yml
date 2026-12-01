@@ -2,9 +2,9 @@ name: Plurk to Discord
 
 on:
   schedule:
-    # 每 30 分鐘檢查一次（注意：時間為 UTC）
+    # 每 30 分鐘檢查一次（UTC 時間）
     - cron: '*/30 * * * *'
-  workflow_dispatch: # 支援手動點擊測試
+  workflow_dispatch: # 支援在網頁上手動點擊測試
 
 permissions:
   contents: write
@@ -37,4 +37,3 @@ jobs:
           git config --local user.name "github-actions[bot]"
           git add state.json
           git diff --quiet && git diff --staged --quiet || (git commit -m "chore: update plurk state" && git push)
-
