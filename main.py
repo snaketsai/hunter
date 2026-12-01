@@ -60,14 +60,37 @@ def send_embed(author, title, content, link, images, color=0xFF574D, footer="Plu
 
 
 def get_plurk_responses(plurk_base36_id):
-    """透過 Plurk 公開 API 取得貼文留言"""
-    plurk_id = int(plurk_base36_id, 36)
-    url = "https://plurk.com"
-    resp = requests.post(url, data={"plurk_id": plurk_id, "from_response": 0}, timeout=15)
-    if resp.status_code != 200:
+    """透過 Plurk 公開 API 取得貼文留言（含瀏覽器標頭與防呆）"""
+    try:
+        plurk_id = int(plurk_base36_id, 36)
+    except ValueError:
+        print(f"略過無效的貼文代碼: {plurk_base36_id}")
         return [], {}
-    data = resp.json()
-    return data.get("responses", []), data.get("friends", {})
+
+    url = "https://plurk.com"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Referer": f"https://plurk.com{plurk_base36_id}",
+        "X-Requested-With": "XMLHttpRequest"
+    }
+
+    try:
+        resp = requests.post(
+            url,
+            data={"plurk_id": plurk_id, "from_response": 0},
+            headers=headers,
+            timeout=15
+        )
+        if resp.status_code != 200 or not resp.text.strip():
+            print(f"取得留言失敗 ({plurk_base36_id})，狀態碼: {resp.status_code}")
+            return [], {}
+
+        data = resp.json()
+        return data.get("responses", []), data.get("friends", {})
+    except Exception as e:
+        print(f"解析留言時發生錯誤 ({plurk_base36_id}): {e}")
+        return [], {}
+
 
 
 def main():
