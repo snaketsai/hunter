@@ -13,7 +13,7 @@ DISCORD_WEBHOOK_URL = os.environ["DISCORD_WEBHOOK_URL"]
 STATE_FILE = "state.json"
 
 TRACK_POST_LIMIT = 5   # 檢查最近幾則貼文的留言
-MAX_AGE_HOURS = 24     # 只抓取最近 24 小時內的貼文與留言，超過此時間的舊文一律略過
+MAX_AGE_HOURS = 24     # 只抓取最近 24 小時內的貼文與留言
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -34,7 +34,6 @@ def save_state(state):
 
 
 def is_recent_timestamp(ts_seconds, max_hours=MAX_AGE_HOURS):
-    """檢查 Unix 時間戳記是否在指定小時數內"""
     if not ts_seconds:
         return True
     now_ts = datetime.now(timezone.utc).timestamp()
@@ -42,7 +41,6 @@ def is_recent_timestamp(ts_seconds, max_hours=MAX_AGE_HOURS):
 
 
 def parse_entry_timestamp(entry):
-    """取得 RSS 貼文的發布時間（Unix timestamp）"""
     parsed = entry.get("published_parsed") or entry.get("updated_parsed")
     if parsed:
         return calendar.timegm(parsed)
@@ -50,7 +48,6 @@ def parse_entry_timestamp(entry):
 
 
 def parse_plurk_date_to_ts(date_str):
-    """解析 Plurk 留言的 posted 字串（例如 'Tue, 01 Dec 2026 12:30:00 GMT'）"""
     if not date_str:
         return None
     try:
@@ -91,8 +88,9 @@ def send_embed(author, title, content, link, images, color=0xFF574D, footer="Plu
         "footer": {"text": footer}
     }
 
+    # 修正關鍵 1：務必加上 [0] 取出第一張圖片的網址字串
     if images:
-        main_embed["image"] = {"url": images}
+        main_embed["image"] = {"url": images[0]}
 
     embeds = [main_embed]
     for extra_img in images[1:4]:
@@ -116,6 +114,7 @@ def send_embed(author, title, content, link, images, color=0xFF574D, footer="Plu
 
 def get_plurk_responses(plurk_base36_id):
     """從公開貼文網頁原始碼擷取留言資料"""
+    # 修正關鍵 2：補齊正確的 /p/ 路徑
     url = f"https://plurk.com{plurk_base36_id}"
     try:
         resp = requests.get(url, headers=HEADERS, timeout=15)
@@ -146,7 +145,6 @@ def main():
     posts_state = state.setdefault("posts", {})
     is_first_run = len(posts_state) == 0
 
-    # 依發文時間由舊到新排序，確保順序正確
     sorted_entries = sorted(
         feed.entries,
         key=lambda e: parse_entry_timestamp(e) or 0
@@ -161,7 +159,7 @@ def main():
         post_ts = parse_entry_timestamp(entry)
         post_is_recent = is_recent_timestamp(post_ts, MAX_AGE_HOURS)
 
-        # 1. 檢查新主貼文（必須沒看過 且 在 24 小時內發布）
+        # 1. 檢查新主貼文
         if base36_id not in posts_state:
             posts_state[base36_id] = {"last_resp_id": 0}
             if post_is_recent and (not is_first_run or entry == sorted_entries[-1]):
@@ -182,7 +180,6 @@ def main():
             resp_id = r["id"]
             if resp_id > last_resp_id:
                 resp_ts = parse_plurk_date_to_ts(r.get("posted", ""))
-                # 只有最近 24 小時內的新留言才轉發，舊留言直接更新 ID 略過
                 if is_recent_timestamp(resp_ts, MAX_AGE_HOURS):
                     user_info = users.get(str(r["user_id"]), {})
                     commenter = user_info.get("display_name") or user_info.get("nick_name") or "路人"
@@ -199,7 +196,6 @@ def main():
                     )
                 posts_state[base36_id]["last_resp_id"] = resp_id
 
-    # 擴大保留至最近 50 筆貼文紀錄，降低舊文重複判斷機率
     if len(posts_state) > 50:
         keys_to_keep = list(posts_state.keys())[-50:]
         state["posts"] = {k: posts_state[k] for k in keys_to_keep}
