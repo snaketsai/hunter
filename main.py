@@ -1,6 +1,9 @@
+import calendar
+from datetime import datetime, timezone
 import json
 import os
 import re
+import time
 import feedparser
 import requests
 from bs4 import BeautifulSoup
@@ -8,7 +11,9 @@ from bs4 import BeautifulSoup
 PLURK_RSS_URL = os.environ["PLURK_RSS_URL"]
 DISCORD_WEBHOOK_URL = os.environ["DISCORD_WEBHOOK_URL"]
 STATE_FILE = "state.json"
-TRACK_POST_LIMIT = 5
+
+TRACK_POST_LIMIT = 5   # 檢查最近幾則貼文的留言
+MAX_AGE_HOURS = 24     # 只抓取最近 24 小時內的貼文與留言，超過此時間的舊文一律略過
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -28,8 +33,35 @@ def save_state(state):
         json.dump(state, f, ensure_ascii=False, indent=2)
 
 
+def is_recent_timestamp(ts_seconds, max_hours=MAX_AGE_HOURS):
+    """檢查 Unix 時間戳記是否在指定小時數內"""
+    if not ts_seconds:
+        return True
+    now_ts = datetime.now(timezone.utc).timestamp()
+    return (now_ts - ts_seconds) <= (max_hours * 3600)
+
+
+def parse_entry_timestamp(entry):
+    """取得 RSS 貼文的發布時間（Unix timestamp）"""
+    parsed = entry.get("published_parsed") or entry.get("updated_parsed")
+    if parsed:
+        return calendar.timegm(parsed)
+    return None
+
+
+def parse_plurk_date_to_ts(date_str):
+    """解析 Plurk 留言的 posted 字串（例如 'Tue, 01 Dec 2026 12:30:00 GMT'）"""
+    if not date_str:
+        return None
+    try:
+        dt = datetime.strptime(date_str, "%a, %d %b %Y %H:%M:%S %Z")
+        return dt.replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
 def parse_html(html_text):
-    """分離純文字與合法圖片網址（排除表符）"""
+    """分離純文字與圖片網址（排除 Plurk 內建表符）"""
     soup = BeautifulSoup(html_text, "html.parser")
     images = []
     for img in soup.find_all("img"):
@@ -59,22 +91,31 @@ def send_embed(author, title, content, link, images, color=0xFF574D, footer="Plu
         "footer": {"text": footer}
     }
 
-    # 修正：必須取 images[0]（字串），不能直接塞整個 list
     if images:
-        main_embed["image"] = {"url": images[0]}
+        main_embed["image"] = {"url": images}
 
     embeds = [main_embed]
     for extra_img in images[1:4]:
         embeds.append({"url": link, "image": {"url": extra_img}})
 
-    resp = requests.post(DISCORD_WEBHOOK_URL, json={"embeds": embeds}, timeout=15)
-    if not resp.ok:
-        print(f"Discord 拒絕請求 ({resp.status_code}): {resp.text}")
-        resp.raise_for_status()
+    for _ in range(3):
+        resp = requests.post(DISCORD_WEBHOOK_URL, json={"embeds": embeds}, timeout=15)
+        if resp.status_code == 429:
+            retry_after = float(resp.json().get("retry_after", 5))
+            print(f"觸發 Discord 限流 (429)，等待 {retry_after} 秒後重試...")
+            time.sleep(retry_after + 0.5)
+            continue
+        if not resp.ok:
+            print(f"Discord 拒絕請求 ({resp.status_code}): {resp.text}")
+            resp.raise_for_status()
+        time.sleep(2)
+        return
+
+    raise RuntimeError("連續觸發 Discord 429 速率限制，發送失敗")
 
 
 def get_plurk_responses(plurk_base36_id):
-    """直接解析公開貼文網頁原始碼中的 RESPONSES 資料，避開 API 限制"""
+    """從公開貼文網頁原始碼擷取留言資料"""
     url = f"https://plurk.com{plurk_base36_id}"
     try:
         resp = requests.get(url, headers=HEADERS, timeout=15)
@@ -83,7 +124,6 @@ def get_plurk_responses(plurk_base36_id):
             return [], {}
 
         html = resp.text
-        # 從頁面 script 中擷取 RESPONSES = [...] 與 USERS = {...}
         resp_match = re.search(r"RESPONSES\s*=\s*(\[.*?\]);\s*\n", html, re.DOTALL)
         users_match = re.search(r"USERS\s*=\s*(\{.*?\});\s*\n", html, re.DOTALL)
 
@@ -106,23 +146,30 @@ def main():
     posts_state = state.setdefault("posts", {})
     is_first_run = len(posts_state) == 0
 
-    recent_entries = list(reversed(feed.entries[:TRACK_POST_LIMIT]))
+    # 依發文時間由舊到新排序，確保順序正確
+    sorted_entries = sorted(
+        feed.entries,
+        key=lambda e: parse_entry_timestamp(e) or 0
+    )[-TRACK_POST_LIMIT:]
 
-    for entry in recent_entries:
+    for entry in sorted_entries:
         link = entry.get("link", "")
         base36_id = link.rstrip("/").split("/")[-1]
         if not base36_id:
             continue
 
-        # 1. 檢查是否為新的主貼文
+        post_ts = parse_entry_timestamp(entry)
+        post_is_recent = is_recent_timestamp(post_ts, MAX_AGE_HOURS)
+
+        # 1. 檢查新主貼文（必須沒看過 且 在 24 小時內發布）
         if base36_id not in posts_state:
             posts_state[base36_id] = {"last_resp_id": 0}
-            if not is_first_run or entry == recent_entries[-1]:
+            if post_is_recent and (not is_first_run or entry == sorted_entries[-1]):
                 title = entry.get("title", "Plurk 新貼文")
                 content, images = parse_html(entry.get("summary", ""))
                 send_embed(author, title, content, link, images, color=0xFF574D, footer="Plurk 新貼文")
 
-        # 2. 抓取該貼文底下的留言
+        # 2. 檢查貼文底下的新留言
         responses, users = get_plurk_responses(base36_id)
         last_resp_id = posts_state[base36_id]["last_resp_id"]
 
@@ -134,24 +181,27 @@ def main():
         for r in responses:
             resp_id = r["id"]
             if resp_id > last_resp_id:
-                user_info = users.get(str(r["user_id"]), {})
-                commenter = user_info.get("display_name") or user_info.get("nick_name") or "路人"
-                raw_html = r.get("content", "")
-                content, images = parse_html(raw_html)
+                resp_ts = parse_plurk_date_to_ts(r.get("posted", ""))
+                # 只有最近 24 小時內的新留言才轉發，舊留言直接更新 ID 略過
+                if is_recent_timestamp(resp_ts, MAX_AGE_HOURS):
+                    user_info = users.get(str(r["user_id"]), {})
+                    commenter = user_info.get("display_name") or user_info.get("nick_name") or "路人"
+                    content, images = parse_html(r.get("content", ""))
 
-                send_embed(
-                    author=f"{commenter} 回覆了貼文",
-                    title=f"💬 回覆：{entry.get('title', '原貼文')[:50]}",
-                    content=content,
-                    link=link,
-                    images=images,
-                    color=0x3B99FC,
-                    footer="Plurk 新留言通知"
-                )
+                    send_embed(
+                        author=f"{commenter} 回覆了貼文",
+                        title=f"💬 回覆：{entry.get('title', '原貼文')[:50]}",
+                        content=content,
+                        link=link,
+                        images=images,
+                        color=0x3B99FC,
+                        footer="Plurk 新留言通知"
+                    )
                 posts_state[base36_id]["last_resp_id"] = resp_id
 
-    if len(posts_state) > 20:
-        keys_to_keep = list(posts_state.keys())[-20:]
+    # 擴大保留至最近 50 筆貼文紀錄，降低舊文重複判斷機率
+    if len(posts_state) > 50:
+        keys_to_keep = list(posts_state.keys())[-50:]
         state["posts"] = {k: posts_state[k] for k in keys_to_keep}
 
     save_state(state)
