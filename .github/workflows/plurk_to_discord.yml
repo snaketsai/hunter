@@ -35,5 +35,6 @@ jobs:
         run: |
           git config --local user.email "github-actions[bot]@://github.com"
           git config --local user.name "github-actions[bot]"
-          git add last_seen.txt
-          git diff --quiet && git diff --staged --quiet || (git commit -m "chore: update last seen plurk" && git push)
+          git add state.json
+          git diff --quiet && git diff --staged --quiet || (git commit -m "chore: update plurk state" && git push)
+
