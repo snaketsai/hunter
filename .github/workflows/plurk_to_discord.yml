@@ -15,10 +15,10 @@ jobs:
 
     steps:
       - name: Checkout repo
-        uses: actions/checkout@v6
+        uses: actions/checkout@v4
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
@@ -35,5 +35,5 @@ jobs:
         run: |
           git config --local user.email "github-actions[bot]@://github.com"
           git config --local user.name "github-actions[bot]"
-          git add state.json
-          git diff --quiet && git diff --staged --quiet || (git commit -m "chore: update plurk state" && git push)
+          git add last_seen.txt
+          git diff --quiet && git diff --staged --quiet || (git commit -m "chore: update last seen plurk" && git push)
