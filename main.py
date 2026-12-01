@@ -1,3 +1,4 @@
+import json
 import os
 import feedparser
 import requests
@@ -5,74 +6,68 @@ from bs4 import BeautifulSoup
 
 PLURK_RSS_URL = os.environ["PLURK_RSS_URL"]
 DISCORD_WEBHOOK_URL = os.environ["DISCORD_WEBHOOK_URL"]
-STATE_FILE = "last_seen.txt"
+STATE_FILE = "state.json"
+TRACK_POST_LIMIT = 5  # 每次檢查最新幾則貼文的底下留言
 
 
-def get_last_seen():
+def load_state():
     if os.path.exists(STATE_FILE):
         with open(STATE_FILE, "r", encoding="utf-8") as f:
-            return f.read().strip()
-    return ""
+            return json.load(f)
+    return {"posts": {}}
 
 
-def save_last_seen(entry_id):
+def save_state(state):
     with open(STATE_FILE, "w", encoding="utf-8") as f:
-        f.write(entry_id)
+        json.dump(state, f, ensure_ascii=False, indent=2)
 
 
-def parse_plurk_content(html_text):
-    """解析 HTML，分離純文字與圖片網址"""
+def parse_html(html_text):
+    """分離純文字與圖片網址（排除表符）"""
     soup = BeautifulSoup(html_text, "html.parser")
-
-    # 找出所有圖片網址，並排除 Plurk 內建表情符號 (emos)
     images = []
     for img in soup.find_all("img"):
         src = img.get("src", "")
         if src and "://plurk.com" not in src:
-            # 確保網址有協定開頭
             if src.startswith("//"):
                 src = "https:" + src
             images.append(src)
 
-    # 將 <br> 轉為換行後取得純文字
     for br in soup.find_all("br"):
         br.replace_with("\n")
     text = soup.get_text().strip()
-
     return text, images
 
 
-def send_to_discord(author, title, content, link, images):
-    # 主卡片設定（Plurk 經典橘紅色 #FF574D）
+def send_embed(author, title, content, link, images, color=0xFF574D, footer="Plurk 動態通知"):
     main_embed = {
-        "title": title[:256],  # Embed 標題上限 256 字
+        "title": title[:256],
         "url": link,
-        "description": content[:4000],  # Embed 內文上限 4096 字
-        "color": 0xFF574D,
-        "author": {
-            "name": author
-        },
-        "footer": {
-            "text": "Plurk 動態通知"
-        }
+        "description": content[:4000] if content else "（無文字內容）",
+        "color": color,
+        "author": {"name": author},
+        "footer": {"text": footer}
     }
-
-    # 若有附圖，將第一張圖放進主卡片
     if images:
-        main_embed["image"] = {"url": images[0]}
+        main_embed["image"] = {"url": images}
 
     embeds = [main_embed]
-
-    # 若單則噗文有多張圖片，Discord 允許同一個 url 的多張 embed 合併顯示為圖集（最多 4 張）
     for extra_img in images[1:4]:
-        embeds.append({
-            "url": link,
-            "image": {"url": extra_img}
-        })
+        embeds.append({"url": link, "image": {"url": extra_img}})
 
-    payload = {"embeds": embeds}
-    resp = requests.post(DISCORD_WEBHOOK_URL, json=payload, timeout=15)
+    resp = requests.post(DISCORD_WEBHOOK_URL, json={"embeds": embeds}, timeout=15)
     resp.raise_for_status()
+
+
+def get_plurk_responses(plurk_base36_id):
+    """透過 Plurk 公開 API 取得貼文留言"""
+    plurk_id = int(plurk_base36_id, 36)
+    url = "https://plurk.com"
+    resp = requests.post(url, data={"plurk_id": plurk_id, "from_response": 0}, timeout=15)
+    if resp.status_code != 200:
+        return [], {}
+    data = resp.json()
+    return data.get("responses", []), data.get("friends", {})
 
 
 def main():
@@ -82,33 +77,64 @@ def main():
         return
 
     author = feed.feed.get("title", "Plurk User")
-    last_seen = get_last_seen()
-    new_entries = []
+    state = load_state()
+    posts_state = state.setdefault("posts", {})
+    is_first_run = len(posts_state) == 0
 
-    for entry in feed.entries:
-        entry_id = entry.get("id") or entry.get("link")
-        if entry_id == last_seen:
-            break
-        new_entries.append(entry)
+    # 只檢查最新的幾則貼文，由舊到新處理
+    recent_entries = list(reversed(feed.entries[:TRACK_POST_LIMIT]))
 
-    if not new_entries:
-        print("目前沒有新噗文")
-        return
-
-    # 第一次執行只發送最新 1 則
-    if not last_seen:
-        new_entries = new_entries[:1]
-
-    for entry in reversed(new_entries):
-        title = entry.get("title", "Plurk 新貼文")
-        raw_summary = entry.get("summary", "")
-        content, images = parse_plurk_content(raw_summary)
+    for entry in recent_entries:
         link = entry.get("link", "")
-        send_to_discord(author, title, content, link, images)
+        base36_id = link.rstrip("/").split("/")[-1]
+        if not base36_id:
+            continue
 
-    newest_id = new_entries[0].get("id") or new_entries[0].get("link")
-    save_last_seen(newest_id)
-    print(f"成功轉發 {len(new_entries)} 則新噗文")
+        # 1. 檢查是否為新的主貼文
+        if base36_id not in posts_state:
+            posts_state[base36_id] = {"last_resp_id": 0}
+            # 第一次執行時只通知最新 1 則主貼文，其餘靜默建檔避免洗版
+            if not is_first_run or entry == recent_entries[-1]:
+                title = entry.get("title", "Plurk 新貼文")
+                content, images = parse_html(entry.get("summary", ""))
+                send_embed(author, title, content, link, images, color=0xFF574D, footer="Plurk 新貼文")
+
+        # 2. 抓取該貼文底下的留言
+        responses, users = get_plurk_responses(base36_id)
+        last_resp_id = posts_state[base36_id]["last_resp_id"]
+
+        if is_first_run:
+            # 第一次執行時，直接把目前最新留言 ID 記起來，不洗版發送舊留言
+            if responses:
+                posts_state[base36_id]["last_resp_id"] = responses[-1]["id"]
+            continue
+
+        for r in responses:
+            resp_id = r["id"]
+            if resp_id > last_resp_id:
+                user_info = users.get(str(r["user_id"]), {})
+                commenter = user_info.get("display_name") or user_info.get("nick_name") or "路人"
+                raw_html = r.get("content", "")
+                content, images = parse_html(raw_html)
+
+                send_embed(
+                    author=f"{commenter} 回覆了貼文",
+                    title=f"💬 回覆：{entry.get('title', '原貼文')[:50]}",
+                    content=content,
+                    link=link,
+                    images=images,
+                    color=0x3B99FC,
+                    footer="Plurk 新留言通知"
+                )
+                posts_state[base36_id]["last_resp_id"] = resp_id
+
+    # 只保留最近 20 筆紀錄，避免 state.json 無限膨脹
+    if len(posts_state) > 20:
+        keys_to_keep = list(posts_state.keys())[-20:]
+        state["posts"] = {k: posts_state[k] for k in keys_to_keep}
+
+    save_state(state)
+    print("檢查完成")
 
 
 if __name__ == "__main__":
