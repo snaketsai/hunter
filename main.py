@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import feedparser
 import requests
 from bs4 import BeautifulSoup
@@ -7,7 +8,12 @@ from bs4 import BeautifulSoup
 PLURK_RSS_URL = os.environ["PLURK_RSS_URL"]
 DISCORD_WEBHOOK_URL = os.environ["DISCORD_WEBHOOK_URL"]
 STATE_FILE = "state.json"
-TRACK_POST_LIMIT = 5  # 每次檢查最新幾則貼文的底下留言
+TRACK_POST_LIMIT = 5
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8"
+}
 
 
 def load_state():
@@ -23,15 +29,16 @@ def save_state(state):
 
 
 def parse_html(html_text):
-    """分離純文字與圖片網址（排除表符）"""
+    """分離純文字與合法圖片網址（排除表符）"""
     soup = BeautifulSoup(html_text, "html.parser")
     images = []
     for img in soup.find_all("img"):
-        src = img.get("src", "")
+        src = img.get("src", "").strip()
         if src and "://plurk.com" not in src:
             if src.startswith("//"):
                 src = "https:" + src
-            images.append(src)
+            if src.startswith("http://") or src.startswith("https://"):
+                images.append(src)
 
     for br in soup.find_all("br"):
         br.replace_with("\n")
@@ -40,57 +47,52 @@ def parse_html(html_text):
 
 
 def send_embed(author, title, content, link, images, color=0xFF574D, footer="Plurk 動態通知"):
+    safe_title = (title or "Plurk 動態").strip()[:250] or "Plurk 動態"
+    safe_content = (content or "（無文字內容）").strip()[:4000]
+
     main_embed = {
-        "title": title[:256],
+        "title": safe_title,
         "url": link,
-        "description": content[:4000] if content else "（無文字內容）",
+        "description": safe_content,
         "color": color,
-        "author": {"name": author},
+        "author": {"name": (author or "Plurk User")[:250]},
         "footer": {"text": footer}
     }
+
+    # 修正：必須取 images[0]（字串），不能直接塞整個 list
     if images:
-        main_embed["image"] = {"url": images}
+        main_embed["image"] = {"url": images[0]}
 
     embeds = [main_embed]
     for extra_img in images[1:4]:
         embeds.append({"url": link, "image": {"url": extra_img}})
 
     resp = requests.post(DISCORD_WEBHOOK_URL, json={"embeds": embeds}, timeout=15)
-    resp.raise_for_status()
+    if not resp.ok:
+        print(f"Discord 拒絕請求 ({resp.status_code}): {resp.text}")
+        resp.raise_for_status()
 
 
 def get_plurk_responses(plurk_base36_id):
-    """透過 Plurk 公開 API 取得貼文留言（含瀏覽器標頭與防呆）"""
+    """直接解析公開貼文網頁原始碼中的 RESPONSES 資料，避開 API 限制"""
+    url = f"https://plurk.com{plurk_base36_id}"
     try:
-        plurk_id = int(plurk_base36_id, 36)
-    except ValueError:
-        print(f"略過無效的貼文代碼: {plurk_base36_id}")
-        return [], {}
-
-    url = "https://plurk.com"
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        "Referer": f"https://plurk.com{plurk_base36_id}",
-        "X-Requested-With": "XMLHttpRequest"
-    }
-
-    try:
-        resp = requests.post(
-            url,
-            data={"plurk_id": plurk_id, "from_response": 0},
-            headers=headers,
-            timeout=15
-        )
-        if resp.status_code != 200 or not resp.text.strip():
-            print(f"取得留言失敗 ({plurk_base36_id})，狀態碼: {resp.status_code}")
+        resp = requests.get(url, headers=HEADERS, timeout=15)
+        if resp.status_code != 200:
+            print(f"無法讀取貼文頁面 ({plurk_base36_id})，狀態碼: {resp.status_code}")
             return [], {}
 
-        data = resp.json()
-        return data.get("responses", []), data.get("friends", {})
-    except Exception as e:
-        print(f"解析留言時發生錯誤 ({plurk_base36_id}): {e}")
-        return [], {}
+        html = resp.text
+        # 從頁面 script 中擷取 RESPONSES = [...] 與 USERS = {...}
+        resp_match = re.search(r"RESPONSES\s*=\s*(\[.*?\]);\s*\n", html, re.DOTALL)
+        users_match = re.search(r"USERS\s*=\s*(\{.*?\});\s*\n", html, re.DOTALL)
 
+        responses = json.loads(resp_match.group(1)) if resp_match else []
+        users = json.loads(users_match.group(1)) if users_match else {}
+        return responses, users
+    except Exception as e:
+        print(f"解析貼文留言時發生錯誤 ({plurk_base36_id}): {e}")
+        return [], {}
 
 
 def main():
@@ -104,7 +106,6 @@ def main():
     posts_state = state.setdefault("posts", {})
     is_first_run = len(posts_state) == 0
 
-    # 只檢查最新的幾則貼文，由舊到新處理
     recent_entries = list(reversed(feed.entries[:TRACK_POST_LIMIT]))
 
     for entry in recent_entries:
@@ -116,7 +117,6 @@ def main():
         # 1. 檢查是否為新的主貼文
         if base36_id not in posts_state:
             posts_state[base36_id] = {"last_resp_id": 0}
-            # 第一次執行時只通知最新 1 則主貼文，其餘靜默建檔避免洗版
             if not is_first_run or entry == recent_entries[-1]:
                 title = entry.get("title", "Plurk 新貼文")
                 content, images = parse_html(entry.get("summary", ""))
@@ -127,7 +127,6 @@ def main():
         last_resp_id = posts_state[base36_id]["last_resp_id"]
 
         if is_first_run:
-            # 第一次執行時，直接把目前最新留言 ID 記起來，不洗版發送舊留言
             if responses:
                 posts_state[base36_id]["last_resp_id"] = responses[-1]["id"]
             continue
@@ -151,7 +150,6 @@ def main():
                 )
                 posts_state[base36_id]["last_resp_id"] = resp_id
 
-    # 只保留最近 20 筆紀錄，避免 state.json 無限膨脹
     if len(posts_state) > 20:
         keys_to_keep = list(posts_state.keys())[-20:]
         state["posts"] = {k: posts_state[k] for k in keys_to_keep}
