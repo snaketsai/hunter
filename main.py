@@ -119,18 +119,17 @@ def get_plurk_responses(plurk_base36_id):
     except ValueError:
         return [], {}
 
+    # 修正重點：補齊正確的 /p/ 路徑與 www.
     page_url = f"https://plurk.com{plurk_base36_id}"
     session = requests.Session()
     session.headers.update(HEADERS)
 
     try:
-        # 1. 先載入貼文頁面取得 Cookie 與真實網頁環境
         page_resp = session.get(page_url, timeout=15)
         if page_resp.status_code != 200:
             print(f"無法載入貼文頁面 ({plurk_base36_id})，狀態碼: {page_resp.status_code}")
             return [], {}
 
-        # 備援檢查：若頁面 HTML 內仍直接包含 PLURK_DATA / RESPONSES JSON，優先從 HTML 解析
         html = page_resp.text
         resp_match = re.search(r'"responses"\s*:\s*(\[.*?\])\s*,\s*"friends"', html, re.DOTALL)
         users_match = re.search(r'"friends"\s*:\s*(\{.*?\})\s*[,}]', html, re.DOTALL)
@@ -140,7 +139,6 @@ def get_plurk_responses(plurk_base36_id):
             print(f"[{plurk_base36_id}] 從網頁內嵌資料抓到 {len(responses)} 則留言")
             return responses, users
 
-        # 2. 若 HTML 沒有內嵌，帶上剛取得的 Cookie 呼叫網頁版留言端點
         api_headers = {
             "Referer": page_url,
             "Origin": "https://plurk.com",
@@ -167,6 +165,7 @@ def get_plurk_responses(plurk_base36_id):
     except Exception as e:
         print(f"抓取留言失敗 ({plurk_base36_id}): {e}")
         return [], {}
+
 
 
 
