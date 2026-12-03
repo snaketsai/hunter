@@ -120,7 +120,7 @@ def get_plurk_responses(plurk_base36_id):
         return [], {}
 
     # 修正重點：補齊正確的 /p/ 路徑與 www.
-    page_url = f"https://plurk.com{plurk_base36_id}"
+    page_url = "https://plurk.com" + "/p/" + plurk_base36_id
     session = requests.Session()
     session.headers.update(HEADERS)
 
