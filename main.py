@@ -2,7 +2,6 @@ import calendar
 from datetime import datetime, timezone
 import json
 import os
-import re
 import time
 import feedparser
 import requests
@@ -12,7 +11,7 @@ PLURK_RSS_URL = os.environ["PLURK_RSS_URL"]
 DISCORD_WEBHOOK_URL = os.environ["DISCORD_WEBHOOK_URL"]
 STATE_FILE = "state.json"
 
-TRACK_POST_LIMIT = 5   # 檢查最近幾則貼文的留言
+TRACK_POST_LIMIT = 5   # 每次檢查最新幾則貼文的留言
 MAX_AGE_HOURS = 24     # 只抓取最近 24 小時內的貼文與留言
 
 HEADERS = {
@@ -34,6 +33,7 @@ def save_state(state):
 
 
 def is_recent_timestamp(ts_seconds, max_hours=MAX_AGE_HOURS):
+    """檢查 Unix 時間戳記是否在指定小時數內"""
     if not ts_seconds:
         return True
     now_ts = datetime.now(timezone.utc).timestamp()
@@ -41,6 +41,7 @@ def is_recent_timestamp(ts_seconds, max_hours=MAX_AGE_HOURS):
 
 
 def parse_entry_timestamp(entry):
+    """取得 RSS 貼文的發布時間（Unix timestamp）"""
     parsed = entry.get("published_parsed") or entry.get("updated_parsed")
     if parsed:
         return calendar.timegm(parsed)
@@ -48,6 +49,7 @@ def parse_entry_timestamp(entry):
 
 
 def parse_plurk_date_to_ts(date_str):
+    """解析 Plurk 留言的 posted 字串（例如 'Tue, 01 Dec 2026 12:30:00 GMT'）"""
     if not date_str:
         return None
     try:
@@ -58,7 +60,7 @@ def parse_plurk_date_to_ts(date_str):
 
 
 def parse_html(html_text):
-    """分離純文字與圖片網址（排除 Plurk 內建表符）"""
+    """分離純文字與合法圖片網址（排除 Plurk 內建表情符號）"""
     soup = BeautifulSoup(html_text, "html.parser")
     images = []
     for img in soup.find_all("img"):
@@ -76,6 +78,7 @@ def parse_html(html_text):
 
 
 def send_embed(author, title, content, link, images, color=0xFF574D, footer="Plurk 動態通知"):
+    """發送 Discord Embed 卡片，內建 429 速率限制自動等待重試"""
     safe_title = (title or "Plurk 動態").strip()[:250] or "Plurk 動態"
     safe_content = (content or "（無文字內容）").strip()[:4000]
 
@@ -88,7 +91,6 @@ def send_embed(author, title, content, link, images, color=0xFF574D, footer="Plu
         "footer": {"text": footer}
     }
 
-    # 修正關鍵 1：務必加上 [0] 取出第一張圖片的網址字串
     if images:
         main_embed["image"] = {"url": images[0]}
 
@@ -137,33 +139,41 @@ def get_plurk_responses(plurk_base36_id):
             "Accept": "application/json, text/javascript, */*; q=0.01"
         }
 
-        # 遇到伺服器瞬間忙碌 (500/429) 時自動重試最多 2 次
-        for attempt in range(2):
-            time.sleep(1.5)
-            api_resp = session.post(
-                base_domain + "/Responses/get",
-                data={"plurk_id": plurk_id, "from_response": 0},
-                headers=api_headers,
-                timeout=15
-            )
-            if api_resp.status_code == 200 and api_resp.text.strip():
-                data = api_resp.json()
-                responses = data.get("responses", [])
-                users = data.get("friends", {})
-                print(f"[{plurk_base36_id}] 從 API 抓到 {len(responses)} 則留言")
-                return responses, users
-            time.sleep(3)
+        time.sleep(1)
+        api_resp = session.post(
+            base_domain + "/Responses/get",
+            data={"plurk_id": plurk_id, "from_response": 0},
+            headers=api_headers,
+            timeout=15
+        )
 
-        print(f"[{plurk_base36_id}] API 暫時無法取得留言，狀態碼: {api_resp.status_code}")
+        if api_resp.status_code == 200 and api_resp.text.strip():
+            data = api_resp.json()
+            responses = data.get("responses", [])
+            users = data.get("friends", {})
+            print(f"[{plurk_base36_id}] 從 API 抓到 {len(responses)} 則留言")
+            return responses, users
+
+        # 若回傳 500，改試帶 offset 參數的備援請求
+        alt_resp = session.post(
+            base_domain + "/Responses/get",
+            data={"plurk_id": plurk_id, "offset": 0},
+            headers=api_headers,
+            timeout=15
+        )
+        if alt_resp.status_code == 200 and alt_resp.text.strip():
+            data = alt_resp.json()
+            responses = data.get("responses", [])
+            users = data.get("friends", {})
+            print(f"[{plurk_base36_id}] 從備援參數抓到 {len(responses)} 則留言")
+            return responses, users
+
+        print(f"[{plurk_base36_id}] 無法取得留言 (狀態碼 {api_resp.status_code})，回應內容: {api_resp.text[:100].strip()}")
         return [], {}
 
     except Exception as e:
         print(f"抓取留言失敗 ({plurk_base36_id}): {e}")
         return [], {}
-
-
-
-
 
 
 def main():
@@ -177,6 +187,7 @@ def main():
     posts_state = state.setdefault("posts", {})
     is_first_run = len(posts_state) == 0
 
+    # 依發文時間由舊到新排序，並只取最新的幾則
     sorted_entries = sorted(
         feed.entries,
         key=lambda e: parse_entry_timestamp(e) or 0
@@ -191,7 +202,7 @@ def main():
         post_ts = parse_entry_timestamp(entry)
         post_is_recent = is_recent_timestamp(post_ts, MAX_AGE_HOURS)
 
-        # 1. 檢查新主貼文
+        # 1. 檢查新主貼文（未曾記錄且在時間限制內）
         if base36_id not in posts_state:
             posts_state[base36_id] = {"last_resp_id": 0}
             if post_is_recent and (not is_first_run or entry == sorted_entries[-1]):
@@ -228,6 +239,7 @@ def main():
                     )
                 posts_state[base36_id]["last_resp_id"] = resp_id
 
+    # 僅保留最近 50 筆紀錄
     if len(posts_state) > 50:
         keys_to_keep = list(posts_state.keys())[-50:]
         state["posts"] = {k: posts_state[k] for k in keys_to_keep}
