@@ -113,40 +113,53 @@ def send_embed(author, title, content, link, images, color=0xFF574D, footer="Plu
 
 
 def get_plurk_responses(plurk_base36_id):
-    """模擬瀏覽器進入貼文頁面取得 Session 後，呼叫真實留言 API"""
+    """從公開貼文網頁原始碼或官方回應端點取得留言"""
     try:
         plurk_id = int(plurk_base36_id, 36)
     except ValueError:
         return [], {}
 
-    # 修正重點：補齊正確的 /p/ 路徑與 www.
-    page_url = "https://plurk.com" + "/p/" + plurk_base36_id
+    base_domain = "https://plurk.com"
+    page_url = base_domain + "/p/" + plurk_base36_id
     session = requests.Session()
     session.headers.update(HEADERS)
 
     try:
         page_resp = session.get(page_url, timeout=15)
         if page_resp.status_code != 200:
-            print(f"無法載入貼文頁面 ({plurk_base36_id})，狀態碼: {page_resp.status_code}")
+            print(f"[{plurk_base36_id}] 無法載入頁面，狀態碼: {page_resp.status_code}")
             return [], {}
 
         html = page_resp.text
-        resp_match = re.search(r'"responses"\s*:\s*(\[.*?\])\s*,\s*"friends"', html, re.DOTALL)
-        users_match = re.search(r'"friends"\s*:\s*(\{.*?\})\s*[,}]', html, re.DOTALL)
-        if resp_match:
-            responses = json.loads(resp_match.group(1))
-            users = json.loads(users_match.group(1)) if users_match else {}
-            print(f"[{plurk_base36_id}] 從網頁內嵌資料抓到 {len(responses)} 則留言")
-            return responses, users
 
+        # 方法 1：從網頁內嵌的 JSON / JS 變數中尋找 responses 陣列
+        for pattern in [
+            r'"responses"\s*:\s*(\[.*?\])\s*,\s*"friends"',
+            r'RESPONSES\s*=\s*(\[.*?\]);',
+            r'"responses"\s*:\s*(\[\{.*?\}\])',
+        ]:
+            m = re.search(pattern, html, re.DOTALL)
+            if m:
+                try:
+                    responses = json.loads(m.group(1))
+                    users_m = re.search(r'"friends"\s*:\s*(\{.*?\})\s*[,}]', html, re.DOTALL)
+                    if not users_m:
+                        users_m = re.search(r'USERS\s*=\s*(\{.*?\});', html, re.DOTALL)
+                    users = json.loads(users_m.group(1)) if users_m else {}
+                    print(f"[{plurk_base36_id}] 從網頁內嵌資料抓到 {len(responses)} 則留言")
+                    return responses, users
+                except Exception:
+                    pass
+
+        # 方法 2：帶上 Session Cookie 呼叫 ://plurk.com
         api_headers = {
             "Referer": page_url,
-            "Origin": "https://plurk.com",
+            "Origin": base_domain,
             "X-Requested-With": "XMLHttpRequest",
             "Accept": "application/json, text/javascript, */*; q=0.01"
         }
         api_resp = session.post(
-            "https://plurk.com/Responses/get2",
+            base_domain + "/Responses/get",
             data={"plurk_id": plurk_id, "from_response": 0},
             headers=api_headers,
             timeout=15
@@ -158,13 +171,17 @@ def get_plurk_responses(plurk_base36_id):
             users = data.get("friends", {})
             print(f"[{plurk_base36_id}] 從 API 抓到 {len(responses)} 則留言")
             return responses, users
-        else:
-            print(f"[{plurk_base36_id}] API 未回傳資料，狀態碼: {api_resp.status_code}，內容前50字: {api_resp.text[:50]}")
-            return [], {}
+
+        # 若前兩種都沒抓到，印出網頁內 responses 關鍵字前後 120 字以便精準定位
+        idx = html.find("responses")
+        snippet = html[max(0, idx - 30):idx + 120].replace("\n", " ") if idx != -1 else "網頁無 responses 字樣"
+        print(f"[{plurk_base36_id}] API 狀態 {api_resp.status_code}，網頁關鍵字片段: {snippet}")
+        return [], {}
 
     except Exception as e:
         print(f"抓取留言失敗 ({plurk_base36_id}): {e}")
         return [], {}
+
 
 
 
