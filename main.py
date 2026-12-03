@@ -113,25 +113,61 @@ def send_embed(author, title, content, link, images, color=0xFF574D, footer="Plu
 
 
 def get_plurk_responses(plurk_base36_id):
-    """從公開貼文網頁原始碼擷取留言資料"""
-    # 修正關鍵 2：補齊正確的 /p/ 路徑
-    url = f"https://plurk.com{plurk_base36_id}"
+    """模擬瀏覽器進入貼文頁面取得 Session 後，呼叫真實留言 API"""
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=15)
-        if resp.status_code != 200:
-            print(f"無法讀取貼文頁面 ({plurk_base36_id})，狀態碼: {resp.status_code}")
+        plurk_id = int(plurk_base36_id, 36)
+    except ValueError:
+        return [], {}
+
+    page_url = f"https://plurk.com{plurk_base36_id}"
+    session = requests.Session()
+    session.headers.update(HEADERS)
+
+    try:
+        # 1. 先載入貼文頁面取得 Cookie 與真實網頁環境
+        page_resp = session.get(page_url, timeout=15)
+        if page_resp.status_code != 200:
+            print(f"無法載入貼文頁面 ({plurk_base36_id})，狀態碼: {page_resp.status_code}")
             return [], {}
 
-        html = resp.text
-        resp_match = re.search(r"RESPONSES\s*=\s*(\[.*?\]);\s*\n", html, re.DOTALL)
-        users_match = re.search(r"USERS\s*=\s*(\{.*?\});\s*\n", html, re.DOTALL)
+        # 備援檢查：若頁面 HTML 內仍直接包含 PLURK_DATA / RESPONSES JSON，優先從 HTML 解析
+        html = page_resp.text
+        resp_match = re.search(r'"responses"\s*:\s*(\[.*?\])\s*,\s*"friends"', html, re.DOTALL)
+        users_match = re.search(r'"friends"\s*:\s*(\{.*?\})\s*[,}]', html, re.DOTALL)
+        if resp_match:
+            responses = json.loads(resp_match.group(1))
+            users = json.loads(users_match.group(1)) if users_match else {}
+            print(f"[{plurk_base36_id}] 從網頁內嵌資料抓到 {len(responses)} 則留言")
+            return responses, users
 
-        responses = json.loads(resp_match.group(1)) if resp_match else []
-        users = json.loads(users_match.group(1)) if users_match else {}
-        return responses, users
+        # 2. 若 HTML 沒有內嵌，帶上剛取得的 Cookie 呼叫網頁版留言端點
+        api_headers = {
+            "Referer": page_url,
+            "Origin": "https://plurk.com",
+            "X-Requested-With": "XMLHttpRequest",
+            "Accept": "application/json, text/javascript, */*; q=0.01"
+        }
+        api_resp = session.post(
+            "https://plurk.com/Responses/get2",
+            data={"plurk_id": plurk_id, "from_response": 0},
+            headers=api_headers,
+            timeout=15
+        )
+
+        if api_resp.status_code == 200 and api_resp.text.strip():
+            data = api_resp.json()
+            responses = data.get("responses", [])
+            users = data.get("friends", {})
+            print(f"[{plurk_base36_id}] 從 API 抓到 {len(responses)} 則留言")
+            return responses, users
+        else:
+            print(f"[{plurk_base36_id}] API 未回傳資料，狀態碼: {api_resp.status_code}，內容前50字: {api_resp.text[:50]}")
+            return [], {}
+
     except Exception as e:
-        print(f"解析貼文留言時發生錯誤 ({plurk_base36_id}): {e}")
+        print(f"抓取留言失敗 ({plurk_base36_id}): {e}")
         return [], {}
+
 
 
 def main():
